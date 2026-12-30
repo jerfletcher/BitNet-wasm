@@ -5,40 +5,18 @@
 #include <memory>
 #include <cstdio>
 #include <cstring>
+#include <cmath>
+#include <algorithm>
 
 #ifdef __EMSCRIPTEN__
 #include <emscripten.h>
 #include <emscripten/bind.h>
 
-// WASM-specific memory alignment helpers for BitNet
-static void* aligned_malloc(size_t size, size_t alignment) {
-    // Ensure alignment is a power of 2
-    if ((alignment & (alignment - 1)) != 0) {
-        alignment = 16; // Default to 16-byte alignment
-    }
-    
-    void* ptr = malloc(size + alignment - 1);
-    if (!ptr) return nullptr;
-    
-    // Align the pointer
-    uintptr_t addr = (uintptr_t)ptr;
-    uintptr_t aligned_addr = (addr + alignment - 1) & ~(alignment - 1);
-    
-    return (void*)aligned_addr;
-}
-
-static void aligned_free(void* ptr) {
-    if (ptr) {
-        free(ptr);
-    }
-}
-#endif
 
 // Use the real BitNet and llama.cpp headers from 3rdparty
 #include "llama.h"
 #include "common.h"
 #include "sampling.h"
-#include "ggml-bitnet.h"
 #include "bitnet_wasm.h"
 
 // Global state using real llama.cpp structures
@@ -57,11 +35,7 @@ extern "C" {
         std::cout << "[bitnet_init] Initializing BitNet-enhanced llama.cpp" << std::endl;
         fflush(stdout);
         
-        // Initialize BitNet extensions with WASM safety checks
-        #ifdef GGML_USE_BITNET
-        ggml_bitnet_init();
-        #endif
-        
+
         // Initialize llama backend directly without common_init() to avoid threading issues
         llama_backend_init();
         llama_numa_init(GGML_NUMA_STRATEGY_DISABLED);
@@ -110,8 +84,8 @@ extern "C" {
             // Set up model parameters using common_params with WASM memory safety
             common_params params;
             params.model = temp_path;
-            params.n_ctx = 512;    // Reasonable context size for BitNet
-            params.n_batch = 512;  // Reasonable batch size
+            params.n_ctx = 256;   // Prompt + 32 generated tokens need headroom; KV F16 ~307KB/token => ~78MB at 256
+            params.n_batch = 16;  // Prompt is processed one token at a time; 16 is ample
             params.cpuparams.n_threads = 1; // Single thread for WASM
             params.cpuparams_batch.n_threads = 1; // Single thread for batch processing
             params.n_gpu_layers = 0; // No GPU in WASM
@@ -194,6 +168,7 @@ extern "C" {
                 return 0;
             }
             
+            std::remove(temp_path); // free the MEMFS duplicate; weights are now in the model object
             std::cout << "Model loaded successfully!" << std::endl;
             std::cout << "Model vocab size: " << llama_n_vocab(g_init_result.model) << std::endl;
             
@@ -251,9 +226,9 @@ extern "C" {
             llama_context_params ctx_params = common_context_params_to_llama(params);
             
             // Override potentially problematic settings for WASM memory constraints
-            ctx_params.n_ctx = 512;           // Reasonable context for BitNet models
-            ctx_params.n_batch = 512;         // Match typical batch size
-            ctx_params.n_ubatch = 512;        // Match batch size
+            ctx_params.n_ctx = 256;          // Prompt + generation headroom; KV F16 ~307KB/token => ~78MB at 256
+            ctx_params.n_batch = 16;         // Single-token decode loop; 16 is ample
+            ctx_params.n_ubatch = 16;        // Match batch size
             ctx_params.flash_attn = false;    // Definitely no flash attention
             ctx_params.type_k = GGML_TYPE_F16; // Keep F16 for BitNet compatibility
             ctx_params.type_v = GGML_TYPE_F16; // Keep F16 for BitNet compatibility
@@ -279,10 +254,10 @@ extern "C" {
             std::cout << "Attempting context creation using wllama's proven retry strategy..." << std::endl;
             
             g_init_result.context = nullptr;
-            int retry_n_ctx = 4096; // Start with much larger size since retry strategy should work
+            int retry_n_ctx = 256; // KV cache ~307KB/token for this model; 256 => ~78MB, acceptable with memory growth
             
             // Implement wllama's exact retry strategy - reduce by 1024 each time
-            for (; retry_n_ctx > 0; retry_n_ctx -= 1024) {
+            for (; retry_n_ctx >= 64; retry_n_ctx /= 2) {
                 ctx_params.n_ctx = retry_n_ctx;
                 
                 std::cout << "Attempting context creation with n_ctx=" << ctx_params.n_ctx << std::endl;
@@ -298,12 +273,8 @@ extern "C" {
                 std::cout << "Context creation failed with n_ctx=" << ctx_params.n_ctx 
                          << ", retrying with n_ctx=" << (retry_n_ctx - 1024) << std::endl;
                 
-                if (retry_n_ctx <= 1024) {
-                    // Final attempt with minimal context
-                    ctx_params.n_ctx = 512;
-                    std::cout << "Final attempt with minimal n_ctx=512" << std::endl;
-                    g_init_result.context = llama_new_context_with_model(g_init_result.model, ctx_params);
-                    break;
+                if (retry_n_ctx <= 64) {
+                    break; // Already tried 8; do not retry smaller
                 }
             }
             
@@ -823,7 +794,6 @@ extern "C" {
         bitnet_free_model();
         
         if (g_initialized) {
-            ggml_bitnet_free();
             llama_backend_free();
             g_initialized = false;
         }
@@ -837,6 +807,7 @@ extern "C" {
         bitnet_ops_count = 0;
     }
 }
+#endif
 
 #ifdef __EMSCRIPTEN__
 // Keep the C functions available via ccall/cwrap
